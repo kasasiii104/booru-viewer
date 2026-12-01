@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { test } = require('node:test');
 const { createPartLoader } = require('../../js/loader.js');
 (async () => {
   let calls = [], broken = true, concurrent = 0, peak = 0;
@@ -93,3 +94,127 @@ const { createPartLoader } = require('../../js/loader.js');
   const dead = createPartLoader({parts:['bad'], fetchJson: async () => {throw Error();}});
   assert.equal(await dead.loadFirst(), null);
 })().catch(e => { console.error(e); process.exitCode = 1; });
+
+function gate() {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+for (const rejectCallback of [false, true]) {
+  test(`loadAll drains pending after retryFailed ${rejectCallback ? 'rejects' : 'resolves'}`, async () => {
+    const calls = [], retried = [], received = [];
+    const entered = gate(), finish = gate();
+    const callbackError = new Error('retry callback failed');
+    let first = true, inFlight = 0, peak = 0;
+    const loader = createPartLoader({
+      parts: ['retry', 'pending1', 'pending2'], stamp: 1,
+      fetchJson: async url => {
+        calls.push(url);
+        peak = Math.max(peak, ++inFlight);
+        try {
+          await Promise.resolve();
+          if (first) { first = false; throw new Error('initial failure'); }
+          return [];
+        } finally {
+          inFlight--;
+        }
+      }
+    });
+    assert.equal(await loader.loadNext(), null);
+    const retry = loader.retryFailed(async part => {
+      retried.push(part.name);
+      entered.release();
+      await finish.promise;
+      if (rejectCallback) throw callbackError;
+    });
+    await entered.promise;
+    const all = loader.loadAll(part => received.push(part.name));
+    const results = Promise.allSettled([retry, all]);
+    assert.deepEqual(calls, ['data/retry?v=1', 'data/retry?v=1']);
+    finish.release();
+    assert.deepEqual(await results, [
+      rejectCallback ? {status:'rejected', reason:callbackError} : {status:'fulfilled', value:undefined},
+      {status:'fulfilled', value:undefined}
+    ]);
+    assert.deepEqual(retried, ['retry']);
+    assert.deepEqual(received, ['pending1', 'pending2']);
+    assert.equal(loader.status().pending, 0);
+    assert.equal(peak, 1);
+    assert.deepEqual(calls, ['data/retry?v=1', 'data/retry?v=1', 'data/pending1?v=1', 'data/pending2?v=1']);
+  });
+}
+
+test('loadAll waits for loadNext and delivers only remaining parts', async () => {
+  const finish = gate(), entered = gate();
+  const calls = [], received = [];
+  const loader = createPartLoader({
+    parts: ['first', 'remaining'], stamp: 1,
+    fetchJson: async url => {
+      calls.push(url);
+      if (url === 'data/first?v=1') {
+        entered.release();
+        await finish.promise;
+      }
+      return [];
+    }
+  });
+  const next = loader.loadNext();
+  await entered.promise;
+  const all = loader.loadAll(part => received.push(part.name));
+  finish.release();
+  assert.equal((await next).name, 'first');
+  await all;
+  assert.deepEqual(received, ['remaining']);
+  assert.deepEqual(calls, ['data/first?v=1', 'data/remaining?v=1']);
+  assert.equal(loader.status().pending, 0);
+});
+
+test('loadAll joins a running loadAll batch', async () => {
+  const loader = createPartLoader({parts:['first'], fetchJson:async () => []});
+  const received = [];
+  const batch = loader.loadAll(part => received.push(part.name));
+  assert.equal(loader.loadAll(() => assert.fail('joined callback ran')), batch);
+  await batch;
+  assert.deepEqual(received, ['first']);
+});
+
+for (const mode of ['loadAll', 'retryFailed']) {
+  test(`${mode} rejects synchronous onPart re-entry`, async () => {
+    let fail = mode === 'retryFailed', callbacks = 0;
+    const loader = createPartLoader({
+      parts:['first', 'second'],
+      fetchJson:async () => {
+        if (fail) { fail = false; throw new Error('initial failure'); }
+        return [];
+      }
+    });
+    if (fail) assert.equal(await loader.loadNext(), null);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${mode} onPart re-entry timed out`)), 2000);
+    });
+    try {
+      await Promise.race([timeout, loader[mode](async () => {
+        callbacks++;
+        const before = loader.status();
+        assert.equal(before.busy, true);
+        assert.equal(before.pending, callbacks === 1 ? 1 : 0);
+        assert.deepEqual(before.failed, []);
+        const operations = ['loadNext', 'loadFirst', 'loadAll', 'retryFailed'];
+        const reentries = operations.map(operation => loader[operation]());
+        assert.deepEqual(loader.status(), before);
+        await Promise.all(reentries.map(promise => assert.rejects(promise, {
+          name:'Error', message:'createPartLoader: re-entrant call from onPart'
+        })));
+        assert.deepEqual(loader.status(), before);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.equal(callbacks, mode === 'loadAll' ? 2 : 1);
+    assert.deepEqual(loader.status(), {
+      total:2, loaded:callbacks, failed:[], pending:2-callbacks, busy:false
+    });
+  });
+}

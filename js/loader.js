@@ -1,7 +1,22 @@
+// At most one fetch runs at a time. During a batch, loadNext waits and returns null on success.
+// loadAll joins another loadAll, or waits for a retry batch or single fetch to settle and rechecks.
+// retryFailed returns the running batch or active fetch.
+// Never call loadNext, loadFirst, loadAll, or retryFailed from onPart: doing so can deadlock.
+// Calls in the synchronous callback reject. Calls after await cannot be detected. status() is safe.
 function createPartLoader({ parts, versions = {}, stamp, fetchJson }) {
   const pending = [...parts], loaded = new Set(), failed = new Set();
-  let active = null, batch = null;
+  let active = null, batch = null, retrying = false, inOnPart = false;
+  const rejectReentry = () => Promise.reject(new Error("createPartLoader: re-entrant call from onPart"));
+  function notify(onPart, part) {
+    inOnPart = true;
+    try {
+      return onPart(part);
+    } finally {
+      inOnPart = false;
+    }
+  }
   function loadNext() {
+    if (inOnPart) return rejectReentry();
     if (batch) return batch.then(() => null);
     return nextPart();
   }
@@ -21,25 +36,34 @@ function createPartLoader({ parts, versions = {}, stamp, fetchJson }) {
     return active;
   }
   async function loadFirst() {
+    if (inOnPart) return rejectReentry();
     while (pending.length || active) { const part = await loadNext(); if (part) return part; }
     return null;
   }
   function loadAll(onPart = () => {}) {
-    if (batch) return batch;
+    if (inOnPart) return rejectReentry();
+    if (batch && !retrying) return batch;
+    const running = batch || active;
+    if (running) {
+      const resume = () => loadAll(onPart);
+      return running.then(resume, resume);
+    }
     batch = (async () => {
-      while (pending.length || active) { const part = await nextPart(); if (part) await onPart(part); }
+      while (pending.length || active) { const part = await nextPart(); if (part) await notify(onPart, part); }
     })().finally(() => { batch = null; });
     return batch;
   }
   function retryFailed(onPart = () => {}) {
+    if (inOnPart) return rejectReentry();
     if (active || batch) return batch || active;
     const retry = [...failed]; failed.clear();
+    retrying = true;
     batch = (async () => {
       for (const name of retry) {
         const part = await loadPart(name);
-        if (part) await onPart(part);
+        if (part) await notify(onPart, part);
       }
-    })().finally(() => { batch = null; });
+    })().finally(() => { retrying = false; batch = null; });
     return batch;
   }
   return { loadNext, loadFirst, loadAll, retryFailed,

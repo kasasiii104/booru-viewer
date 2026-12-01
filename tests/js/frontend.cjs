@@ -1,7 +1,19 @@
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const gelbooruBoundaries = process.argv.includes('--gelbooru-boundaries');
 class Element {
   constructor() { this.children=[]; this.style={}; this.dataset={}; this.hidden=false; this.textContent='';
-    this.classList={toggle(){}, add(){}, remove(){}, contains(){return false;}}; }
+    const classes = new Set();
+    this.classList = gelbooruBoundaries ? {
+      add: name => classes.add(name),
+      remove: name => classes.delete(name),
+      contains: name => classes.has(name),
+      toggle(name, force = !classes.has(name)) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+        return force;
+      }
+    } : {toggle(){}, add(){}, remove(){}, contains(){return false;}};
+  }
   set innerHTML(v) {this.children=[];} get innerHTML() {return '';}
   append(...v) {this.children.push(...v);} appendChild(v) {this.append(v);}
   addEventListener() {} cloneNode() {return new Element();} replaceWith() {}
@@ -116,7 +128,7 @@ class Element {
     assert.equal(literals,1);
     return;
   }
-  if (process.argv.includes('--gelbooru-boundaries')) {
+  if (gelbooruBoundaries) {
     const opened=[], previewed=[];
     window.open=(...args)=>opened.push(args);
     context.previewed=previewed;
@@ -150,6 +162,40 @@ class Element {
     check(481,false,true);
     check(481,false,true,480);
     check(481,false,true,720);
+    const checkThumbnailMapping = (count, favOnly, visible, expectedCards) => {
+      const items = Array.from({length:count}, (_, i) => {
+        const kind = i % 7;
+        return {
+          ...row(i), score:count-i,
+          source:kind === 3 ? 'danbooru' : 'gelbooru',
+          preview_url:kind === 0 ? '' : [2, 4, 6].includes(kind)
+            ? `https://img4.gelbooru.com/thumbs/${i}.jpg`
+            : `data/thumbs/${i}.jpg`
+        };
+      });
+      context.testItems = [...items].reverse();
+      context.testFavOnly = favOnly;
+      context.testVisible = visible;
+      context.localStorage.getItem = () => JSON.stringify(items.map(item => item.md5));
+      vm.runInContext('state.items=testItems; state.favOnly=testFavOnly; state.visible=testVisible; renderGrid()', context);
+      const sorted = vm.runInContext('filtered()', context);
+      assert.deepEqual(Array.from(sorted), items);
+      const cards = get('grid').children;
+      assert.equal(cards.length, expectedCards);
+      for (const index of new Set([0, 239, 240, 241, 479, 480, cards.length - 1])) {
+        if (index >= cards.length) continue;
+        const item = sorted[index], thumb = cards[index].querySelector('.thumb');
+        const external = item.source === 'gelbooru' &&
+          (!item.preview_url || item.preview_url.startsWith('https://img4.gelbooru.com/'));
+        const label = `count=${count} favorites=${favOnly} visible=${visible} index=${index}`;
+        assert.equal(thumb.classList.contains('external'), external, label);
+        assert.equal(thumb.style.backgroundImage, external ? '' : `url(${JSON.stringify(item.preview_url)})`, label);
+        assert.equal(thumb.querySelector('.play').textContent, external ? 'Gelbooru' : '▶', label);
+      }
+    };
+    for (const count of [240, 241, 481]) checkThumbnailMapping(count, true, 240, count);
+    checkThumbnailMapping(481, true, 480, 480);
+    for (const visible of [240, 480, 720]) checkThumbnailMapping(721, false, visible, visible);
     return;
   }
   if (allFail || taxonomyFail || catalogFail) {
